@@ -10,7 +10,7 @@ use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
 #[cfg(not(test))]
 use rias::task::{Task, executor::Executor};
-use rias::{memory, println};
+use rias::{fs, memory, println};
 
 entry_point!(kernel_main);
 
@@ -42,6 +42,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let mut frame_allocator = unsafe { BootInfoFrameAllocator::init(&boot_info.memory_map) };
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    fs::init();
 
     // run tests before the executor: `executor.run()` never returns
     #[cfg(test)]

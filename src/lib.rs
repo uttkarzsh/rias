@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod allocator;
+pub mod fs;
 pub mod interrupts;
 pub mod memory;
 pub mod serial;
