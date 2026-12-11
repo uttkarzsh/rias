@@ -2,11 +2,16 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
 use spin::Mutex;
 
+pub mod path;
+
 pub type InodeId = usize;
 
 pub const ROOT: InodeId = 0;
 
 pub const MAX_NAME: usize = 32;
+
+/// max total bytes of all files, so writes can't use up the heap
+pub const QUOTA: usize = 32 * 1024;
 
 pub enum Kind {
     File(Vec<u8>),
@@ -23,7 +28,10 @@ pub enum FsError {
     NotFound,
     AlreadyExists,
     NotADirectory,
+    IsADirectory,
+    NotEmpty,
     InvalidName,
+    NoSpace,
 }
 
 impl fmt::Display for FsError {
@@ -32,7 +40,10 @@ impl fmt::Display for FsError {
             FsError::NotFound => "not found",
             FsError::AlreadyExists => "already exists",
             FsError::NotADirectory => "not a directory",
+            FsError::IsADirectory => "is a directory",
+            FsError::NotEmpty => "directory not empty",
             FsError::InvalidName => "invalid name",
+            FsError::NoSpace => "no space left",
         };
         f.write_str(msg)
     }
@@ -40,6 +51,7 @@ impl fmt::Display for FsError {
 
 pub struct RiasFS {
     inodes: Vec<Option<Inode>>,
+    used_bytes: usize,
 }
 
 impl Default for RiasFS {
@@ -50,7 +62,10 @@ impl Default for RiasFS {
 
 impl RiasFS {
     pub const fn new() -> Self {
-        RiasFS { inodes: Vec::new() }
+        RiasFS {
+            inodes: Vec::new(),
+            used_bytes: 0,
+        }
     }
 
     fn create_root(&mut self) {
@@ -107,6 +122,73 @@ impl RiasFS {
         let id = self.alloc_inode(Inode { kind, parent });
         self.entries_mut(parent)?.insert(String::from(name), id);
         Ok(id)
+    }
+
+    pub fn read(&self, id: InodeId) -> Result<&[u8], FsError> {
+        match &self.get(id).ok_or(FsError::NotFound)?.kind {
+            Kind::File(data) => Ok(data),
+            Kind::Directory(_) => Err(FsError::IsADirectory),
+        }
+    }
+
+    fn file_mut(&mut self, id: InodeId) -> Result<&mut Vec<u8>, FsError> {
+        match &mut self.get_mut(id).ok_or(FsError::NotFound)?.kind {
+            Kind::File(data) => Ok(data),
+            Kind::Directory(_) => Err(FsError::IsADirectory),
+        }
+    }
+
+    pub fn write(&mut self, id: InodeId, bytes: &[u8]) -> Result<(), FsError> {
+        let old_len = self.read(id)?.len();
+        self.charge(old_len, bytes.len())?;
+        // new vec so a shrinking file frees its old buffer
+        *self.file_mut(id)? = bytes.to_vec();
+        Ok(())
+    }
+
+    pub fn append(&mut self, id: InodeId, bytes: &[u8]) -> Result<(), FsError> {
+        let old_len = self.read(id)?.len();
+        self.charge(old_len, old_len + bytes.len())?;
+        self.file_mut(id)?.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// NoSpace (and no change) if the new size goes over QUOTA
+    fn charge(&mut self, old_len: usize, new_len: usize) -> Result<(), FsError> {
+        // can't underflow: used_bytes includes old_len
+        let total = self.used_bytes - old_len + new_len;
+        if total > QUOTA {
+            return Err(FsError::NoSpace);
+        }
+        self.used_bytes = total;
+        Ok(())
+    }
+
+    /// dirs must be empty. root can't be removed, no dir has an entry for it
+    pub fn remove(&mut self, dir: InodeId, name: &str) -> Result<(), FsError> {
+        let id = self.lookup(dir, name)?;
+        let freed = match &self.get(id).ok_or(FsError::NotFound)?.kind {
+            Kind::Directory(entries) if !entries.is_empty() => return Err(FsError::NotEmpty),
+            Kind::Directory(_) => 0,
+            Kind::File(data) => data.len(),
+        };
+        self.entries_mut(dir)?.remove(name);
+        self.inodes[id] = None;
+        self.used_bytes -= freed;
+        Ok(())
+    }
+
+    /// None for the root
+    pub fn name_of(&self, id: InodeId) -> Option<&str> {
+        if id == ROOT {
+            return None;
+        }
+        let parent = self.get(id)?.parent;
+        self.entries(parent)
+            .ok()?
+            .iter()
+            .find(|(_, child)| **child == id)
+            .map(|(name, _)| name.as_str())
     }
 
     /// stores `inode` in the first free slot, or at the end, and returns its id

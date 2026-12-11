@@ -188,8 +188,7 @@ pub fn _print(args: fmt::Arguments) {
     });
 }
 
-/// Runs `f` with the foreground colour set to `fg`, then restores the previous
-/// colour. The lock is released while `f` runs, so `f` can freely use `print!`.
+/// runs f with foreground colour fg, then restores the old colour
 pub fn with_color<R>(fg: Color, f: impl FnOnce() -> R) -> R {
     use x86_64::instructions::interrupts;
 

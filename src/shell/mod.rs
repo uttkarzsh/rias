@@ -1,11 +1,13 @@
 pub mod commands;
+pub mod fs_commands;
 mod line;
 
 use crate::{
+    fs::{InodeId, ROOT},
     print, println,
     shell::line::Action,
     task::keyboard::KeyReader,
-    vga_buffer::{with_color, Color},
+    vga_buffer::{Color, with_color},
 };
 use line::LineEditor;
 use pc_keyboard::DecodedKey;
@@ -13,6 +15,7 @@ use pc_keyboard::DecodedKey;
 pub async fn run() {
     let mut keys = KeyReader::new();
     let mut line = LineEditor::new();
+    let mut cwd: InodeId = ROOT;
     print!("riash > ");
     loop {
         let DecodedKey::Unicode(c) = keys.next_key().await else {
@@ -23,7 +26,7 @@ pub async fn run() {
             Action::Erase => print!("\x08"),
             Action::Submit => {
                 println!();
-                with_color(Color::LightRed, || commands::execute(line.line()));
+                with_color(Color::LightRed, || commands::execute(line.line(), &mut cwd));
                 line.clear();
                 print!("riash > ");
             }
