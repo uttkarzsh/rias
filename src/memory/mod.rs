@@ -7,6 +7,13 @@ use x86_64::{
 };
 
 use core::panic;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+pub fn phys_to_virt(addr: u64) -> VirtAddr {
+    VirtAddr::new(PHYS_OFFSET.load(Ordering::Relaxed) + addr)
+}
 
 // this fn returns a mutable ref to the active lvl 4 table. it is unsafe bc the caller must
 // guarantee that the complete physical memory is mapped to the virtual memory at the passed arg.
@@ -69,6 +76,7 @@ fn translate_addr_inner(addr: VirtAddr, physical_memory_offset: VirtAddr) -> Opt
 /// the complete physical memory must be mapped to virtual memory at `physical_memory_offset`.
 /// must be only called once to avoid aliasing &mut
 pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    PHYS_OFFSET.store(physical_memory_offset.as_u64(), Ordering::Relaxed);
     unsafe {
         let level_4_table = active_level_4_table(physical_memory_offset);
         OffsetPageTable::new(level_4_table, physical_memory_offset)

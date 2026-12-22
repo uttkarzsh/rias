@@ -10,7 +10,7 @@ use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
 #[cfg(not(test))]
 use rias::task::{Task, executor::Executor};
-use rias::{fs, memory, println};
+use rias::{fs, memory};
 
 entry_point!(kernel_main);
 
@@ -18,22 +18,6 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     use rias::allocator;
     use rias::memory::BootInfoFrameAllocator;
     use x86_64::VirtAddr;
-
-    println!(
-        r#"
-       _            ___  ____
-  _ __(_) __ _ ___ / _ \/ ___|
- | '__| |/ _` / __| | | \___ \
- | |  | | (_| \__ \ |_| |___) |
- |_|  |_|\__,_|___/\___/|____/
-
-
- Welcome! You are logged in. This is the Crimson-Kerneled OS.
- Enter "help" to start.
-
-
-"#
-    );
 
     rias::init();
 
@@ -62,7 +46,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("{}", info);
+    rias::println!("{}", info);
     rias::hlt_loop();
 }
 

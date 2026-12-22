@@ -39,8 +39,8 @@ struct ScreenChar {
     color_code: ColorCode,
 }
 
-const BUFFER_HEIGHT: usize = 25;
-const BUFFER_WIDTH: usize = 80;
+pub const BUFFER_HEIGHT: usize = 25;
+pub const BUFFER_WIDTH: usize = 80;
 
 #[repr(transparent)]
 struct Buffer {
@@ -144,6 +144,50 @@ impl Writer {
         }
     }
 
+    pub fn write_at(&mut self, row: usize, col: usize, s: &str, fg: Color, bg: Color) {
+        if row >= BUFFER_HEIGHT {
+            return;
+        }
+        let color_code = ColorCode::new(fg, bg);
+        for (i, byte) in s.bytes().enumerate() {
+            if col + i >= BUFFER_WIDTH {
+                break;
+            }
+            let ascii_character = match byte {
+                0x20..=0x7e => byte,
+                _ => 0xfe,
+            };
+            self.buffer.chars[row][col + i].write(ScreenChar {
+                ascii_character,
+                color_code,
+            });
+        }
+    }
+
+    pub fn draw_glyphs(&mut self, row: usize, col: usize, width: usize, first: u8, attrs: &[u8]) {
+        for (i, &attr) in attrs.iter().enumerate() {
+            let (r, c) = (row + i / width, col + i % width);
+            if r < BUFFER_HEIGHT && c < BUFFER_WIDTH {
+                self.buffer.chars[r][c].write(ScreenChar {
+                    ascii_character: first.wrapping_add(i as u8),
+                    color_code: ColorCode(attr),
+                });
+            }
+        }
+    }
+
+    pub fn set_cursor_visible(&self, visible: bool) {
+        use x86_64::instructions::port::Port;
+
+        let mut index = Port::<u8>::new(0x3D4);
+        let mut data = Port::<u8>::new(0x3D5);
+        unsafe {
+            index.write(0x0A);
+            let start = data.read();
+            data.write(if visible { start & !0x20 } else { start | 0x20 });
+        }
+    }
+
     pub fn write_string(&mut self, s: &str) {
         for byte in s.bytes() {
             match byte {
@@ -186,6 +230,114 @@ pub fn _print(args: fmt::Arguments) {
         writer.write_fmt(args).unwrap();
         writer.update_cursor();
     });
+}
+
+const DAC_INDEX: [u8; 16] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+];
+
+pub fn palette() -> [[u8; 3]; 16] {
+    use x86_64::instructions::port::Port;
+
+    let mut colors = [[0; 3]; 16];
+    let mut index = Port::<u8>::new(0x3C7);
+    let mut data = Port::<u8>::new(0x3C9);
+    for (dac, rgb) in DAC_INDEX.iter().zip(colors.iter_mut()) {
+        unsafe {
+            index.write(*dac);
+            for c in rgb.iter_mut() {
+                *c = data.read();
+            }
+        }
+    }
+    colors
+}
+
+pub fn set_palette(colors: &[[u8; 3]; 16]) {
+    for (dac, rgb) in DAC_INDEX.iter().zip(colors) {
+        write_dac(*dac, *rgb);
+    }
+}
+
+pub fn set_color_rgb(color: Color, rgb: [u8; 3]) {
+    write_dac(DAC_INDEX[color as usize], rgb);
+}
+
+fn write_dac(dac: u8, rgb: [u8; 3]) {
+    use x86_64::instructions::port::Port;
+
+    let mut data = Port::<u8>::new(0x3C9);
+    unsafe {
+        Port::<u8>::new(0x3C8).write(dac);
+        for c in rgb {
+            data.write(c);
+        }
+    }
+}
+
+pub fn set_blink(enabled: bool) {
+    use x86_64::instructions::port::Port;
+
+    let mut attr = Port::<u8>::new(0x3C0);
+    unsafe {
+        Port::<u8>::new(0x3DA).read();
+        attr.write(0x30);
+        let mode: u8 = Port::<u8>::new(0x3C1).read();
+        attr.write(if enabled { mode | 0x08 } else { mode & !0x08 });
+    }
+}
+
+pub fn swap_glyphs(first: u8, glyphs: &mut [[u8; 16]]) {
+    use x86_64::instructions::{interrupts, port::Port};
+
+    assert!(first as usize + glyphs.len() <= 256);
+    let font = crate::memory::phys_to_virt(0xA0000).as_mut_ptr::<u8>();
+    let set = |index: u16, reg: u8, value: u8| unsafe {
+        Port::<u8>::new(index).write(reg);
+        Port::<u8>::new(index + 1).write(value);
+    };
+    interrupts::without_interrupts(|| {
+        set(0x3C4, 0x02, 0x04);
+        set(0x3C4, 0x04, 0x07);
+        set(0x3CE, 0x04, 0x02);
+        set(0x3CE, 0x05, 0x00);
+        set(0x3CE, 0x06, 0x00);
+        for (i, glyph) in glyphs.iter_mut().enumerate() {
+            for (row, byte) in glyph.iter_mut().enumerate() {
+                unsafe {
+                    let cell = font.add((first as usize + i) * 32 + row);
+                    let old = cell.read_volatile();
+                    cell.write_volatile(*byte);
+                    *byte = old;
+                }
+            }
+        }
+        set(0x3C4, 0x02, 0x03);
+        set(0x3C4, 0x04, 0x03);
+        set(0x3CE, 0x04, 0x00);
+        set(0x3CE, 0x05, 0x10);
+        set(0x3CE, 0x06, 0x0E);
+    });
+}
+
+pub fn set_nine_dot(enabled: bool) {
+    use x86_64::instructions::port::Port;
+
+    let mut seq_index = Port::<u8>::new(0x3C4);
+    let mut seq_data = Port::<u8>::new(0x3C5);
+    let mut attr = Port::<u8>::new(0x3C0);
+    unsafe {
+        seq_index.write(0x01);
+        let clocking: u8 = seq_data.read();
+        seq_data.write(if enabled {
+            clocking & !0x01
+        } else {
+            clocking | 0x01
+        });
+        Port::<u8>::new(0x3DA).read();
+        attr.write(0x33);
+        attr.write(if enabled { 0x08 } else { 0x00 });
+    }
 }
 
 /// runs f with foreground colour fg, then restores the old colour
