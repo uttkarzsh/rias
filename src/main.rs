@@ -8,24 +8,15 @@ extern crate alloc;
 
 use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
+use rias::fs;
 #[cfg(not(test))]
 use rias::task::{Task, executor::Executor};
-use rias::{fs, memory};
 
 entry_point!(kernel_main);
 
 fn kernel_main(boot_info: &'static BootInfo) -> ! {
-    use rias::allocator;
-    use rias::memory::BootInfoFrameAllocator;
-    use x86_64::VirtAddr;
-
     rias::init();
-
-    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { memory::init(phys_mem_offset) };
-    let mut frame_allocator = unsafe { BootInfoFrameAllocator::init(&boot_info.memory_map) };
-
-    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    rias::init_memory(boot_info);
     fs::init();
 
     // run tests before the executor: `executor.run()` never returns

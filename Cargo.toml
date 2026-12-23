@@ -48,3 +48,7 @@ test-timeout = 150
 [[test]]
 name = "stack_overflow"
 harness = false
+
+[[test]]
+name = "invalid_opcode"
+harness = false

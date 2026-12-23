@@ -13,14 +13,37 @@ pub const MAX_NAME: usize = 32;
 /// max total bytes of all files, so writes can't use up the heap
 pub const QUOTA: usize = 32 * 1024;
 
-pub enum Kind {
+pub const MAX_INODES: usize = 256;
+
+enum Kind {
     File(Vec<u8>),
     Directory(BTreeMap<String, InodeId>),
 }
 
-pub struct Inode {
-    pub kind: Kind,
+struct Inode {
+    kind: Kind,
+    parent: InodeId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub is_dir: bool,
+    pub size: usize,
     pub parent: InodeId,
+}
+
+pub trait FileSystem: Send {
+    fn stat(&mut self, id: InodeId) -> Result<Stat, FsError>;
+    fn lookup(&mut self, dir: InodeId, name: &str) -> Result<InodeId, FsError>;
+    fn entries(&mut self, dir: InodeId) -> Result<Vec<(String, InodeId)>, FsError>;
+    fn create(&mut self, dir: InodeId, name: &str, is_dir: bool) -> Result<InodeId, FsError>;
+    /// dirs must be empty
+    fn remove(&mut self, dir: InodeId, name: &str) -> Result<(), FsError>;
+    /// returns the number of bytes read, 0 at the end of the file
+    fn read_at(&mut self, id: InodeId, offset: usize, buf: &mut [u8]) -> Result<usize, FsError>;
+    fn write_at(&mut self, id: InodeId, offset: usize, bytes: &[u8]) -> Result<(), FsError>;
+    /// shrinks the file to `size`
+    fn truncate(&mut self, id: InodeId, size: usize) -> Result<(), FsError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +91,7 @@ impl RiasFS {
         }
     }
 
-    fn create_root(&mut self) {
+    pub fn create_root(&mut self) {
         if self.inodes.is_empty() {
             self.inodes.push(Some(Inode {
                 kind: Kind::Directory(BTreeMap::new()),
@@ -77,132 +100,143 @@ impl RiasFS {
         }
     }
 
-    pub fn get(&self, id: InodeId) -> Option<&Inode> {
-        self.inodes.get(id)?.as_ref()
-    }
-
-    fn get_mut(&mut self, id: InodeId) -> Option<&mut Inode> {
-        self.inodes.get_mut(id)?.as_mut()
-    }
-
-    pub fn entries(&self, dir: InodeId) -> Result<&BTreeMap<String, InodeId>, FsError> {
-        match &self.get(dir).ok_or(FsError::NotFound)?.kind {
-            Kind::Directory(entries) => Ok(entries),
-            Kind::File(_) => Err(FsError::NotADirectory),
-        }
-    }
-
-    fn entries_mut(&mut self, dir: InodeId) -> Result<&mut BTreeMap<String, InodeId>, FsError> {
-        match &mut self.get_mut(dir).ok_or(FsError::NotFound)?.kind {
-            Kind::Directory(entries) => Ok(entries),
-            Kind::File(_) => Err(FsError::NotADirectory),
-        }
-    }
-
-    pub fn lookup(&self, dir: InodeId, name: &str) -> Result<InodeId, FsError> {
-        self.entries(dir)?
-            .get(name)
-            .copied()
+    fn get(&self, id: InodeId) -> Result<&Inode, FsError> {
+        self.inodes
+            .get(id)
+            .and_then(Option::as_ref)
             .ok_or(FsError::NotFound)
     }
 
-    pub fn create_file(&mut self, parent: InodeId, name: &str) -> Result<InodeId, FsError> {
-        self.create(parent, name, Kind::File(Vec::new()))
+    fn get_mut(&mut self, id: InodeId) -> Result<&mut Inode, FsError> {
+        self.inodes
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .ok_or(FsError::NotFound)
     }
 
-    pub fn create_dir(&mut self, parent: InodeId, name: &str) -> Result<InodeId, FsError> {
-        self.create(parent, name, Kind::Directory(BTreeMap::new()))
-    }
-
-    fn create(&mut self, parent: InodeId, name: &str, kind: Kind) -> Result<InodeId, FsError> {
-        validate_name(name)?;
-        if self.entries(parent)?.contains_key(name) {
-            return Err(FsError::AlreadyExists);
+    fn dir(&self, id: InodeId) -> Result<&BTreeMap<String, InodeId>, FsError> {
+        match &self.get(id)?.kind {
+            Kind::Directory(entries) => Ok(entries),
+            Kind::File(_) => Err(FsError::NotADirectory),
         }
-        let id = self.alloc_inode(Inode { kind, parent });
-        self.entries_mut(parent)?.insert(String::from(name), id);
-        Ok(id)
     }
 
-    pub fn read(&self, id: InodeId) -> Result<&[u8], FsError> {
-        match &self.get(id).ok_or(FsError::NotFound)?.kind {
+    fn dir_mut(&mut self, id: InodeId) -> Result<&mut BTreeMap<String, InodeId>, FsError> {
+        match &mut self.get_mut(id)?.kind {
+            Kind::Directory(entries) => Ok(entries),
+            Kind::File(_) => Err(FsError::NotADirectory),
+        }
+    }
+
+    fn file(&self, id: InodeId) -> Result<&[u8], FsError> {
+        match &self.get(id)?.kind {
             Kind::File(data) => Ok(data),
             Kind::Directory(_) => Err(FsError::IsADirectory),
         }
     }
 
     fn file_mut(&mut self, id: InodeId) -> Result<&mut Vec<u8>, FsError> {
-        match &mut self.get_mut(id).ok_or(FsError::NotFound)?.kind {
+        match &mut self.get_mut(id)?.kind {
             Kind::File(data) => Ok(data),
             Kind::Directory(_) => Err(FsError::IsADirectory),
         }
     }
 
-    pub fn write(&mut self, id: InodeId, bytes: &[u8]) -> Result<(), FsError> {
-        let old_len = self.read(id)?.len();
-        self.charge(old_len, bytes.len())?;
-        // new vec so a shrinking file frees its old buffer
-        *self.file_mut(id)? = bytes.to_vec();
-        Ok(())
-    }
-
-    pub fn append(&mut self, id: InodeId, bytes: &[u8]) -> Result<(), FsError> {
-        let old_len = self.read(id)?.len();
-        self.charge(old_len, old_len + bytes.len())?;
-        self.file_mut(id)?.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    /// NoSpace (and no change) if the new size goes over QUOTA
-    fn charge(&mut self, old_len: usize, new_len: usize) -> Result<(), FsError> {
-        // can't underflow: used_bytes includes old_len
-        let total = self.used_bytes - old_len + new_len;
-        if total > QUOTA {
+    /// stores `inode` in the first free slot, or at the end, and returns its id
+    fn alloc_inode(&mut self, inode: Inode) -> Result<InodeId, FsError> {
+        if let Some(id) = self.inodes.iter().position(Option::is_none) {
+            self.inodes[id] = Some(inode);
+            return Ok(id);
+        }
+        if self.inodes.len() >= MAX_INODES {
             return Err(FsError::NoSpace);
         }
-        self.used_bytes = total;
-        Ok(())
+        self.inodes.push(Some(inode));
+        Ok(self.inodes.len() - 1)
+    }
+}
+
+impl FileSystem for RiasFS {
+    fn stat(&mut self, id: InodeId) -> Result<Stat, FsError> {
+        let inode = self.get(id)?;
+        let (is_dir, size) = match &inode.kind {
+            Kind::File(data) => (false, data.len()),
+            Kind::Directory(_) => (true, 0),
+        };
+        Ok(Stat {
+            is_dir,
+            size,
+            parent: inode.parent,
+        })
     }
 
-    /// dirs must be empty. root can't be removed, no dir has an entry for it
-    pub fn remove(&mut self, dir: InodeId, name: &str) -> Result<(), FsError> {
+    fn lookup(&mut self, dir: InodeId, name: &str) -> Result<InodeId, FsError> {
+        self.dir(dir)?.get(name).copied().ok_or(FsError::NotFound)
+    }
+
+    fn entries(&mut self, dir: InodeId) -> Result<Vec<(String, InodeId)>, FsError> {
+        let entries = self.dir(dir)?.iter();
+        Ok(entries.map(|(name, &id)| (name.clone(), id)).collect())
+    }
+
+    fn create(&mut self, dir: InodeId, name: &str, is_dir: bool) -> Result<InodeId, FsError> {
+        validate_name(name)?;
+        if self.dir(dir)?.contains_key(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let kind = if is_dir {
+            Kind::Directory(BTreeMap::new())
+        } else {
+            Kind::File(Vec::new())
+        };
+        let id = self.alloc_inode(Inode { kind, parent: dir })?;
+        self.dir_mut(dir)?.insert(String::from(name), id);
+        Ok(id)
+    }
+
+    fn remove(&mut self, dir: InodeId, name: &str) -> Result<(), FsError> {
         let id = self.lookup(dir, name)?;
-        let freed = match &self.get(id).ok_or(FsError::NotFound)?.kind {
+        let freed = match &self.get(id)?.kind {
             Kind::Directory(entries) if !entries.is_empty() => return Err(FsError::NotEmpty),
             Kind::Directory(_) => 0,
             Kind::File(data) => data.len(),
         };
-        self.entries_mut(dir)?.remove(name);
+        self.dir_mut(dir)?.remove(name);
         self.inodes[id] = None;
         self.used_bytes -= freed;
         Ok(())
     }
 
-    /// None for the root
-    pub fn name_of(&self, id: InodeId) -> Option<&str> {
-        if id == ROOT {
-            return None;
-        }
-        let parent = self.get(id)?.parent;
-        self.entries(parent)
-            .ok()?
-            .iter()
-            .find(|(_, child)| **child == id)
-            .map(|(name, _)| name.as_str())
+    fn read_at(&mut self, id: InodeId, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+        let data = self.file(id)?.get(offset..).unwrap_or(&[]);
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
     }
 
-    /// stores `inode` in the first free slot, or at the end, and returns its id
-    fn alloc_inode(&mut self, inode: Inode) -> InodeId {
-        match self.inodes.iter().position(Option::is_none) {
-            Some(id) => {
-                self.inodes[id] = Some(inode);
-                id
-            }
-            None => {
-                self.inodes.push(Some(inode));
-                self.inodes.len() - 1
-            }
+    fn write_at(&mut self, id: InodeId, offset: usize, bytes: &[u8]) -> Result<(), FsError> {
+        let old_len = self.file(id)?.len();
+        let end = offset.checked_add(bytes.len()).ok_or(FsError::NoSpace)?;
+        let new_len = old_len.max(end);
+        if new_len - old_len > QUOTA - self.used_bytes {
+            return Err(FsError::NoSpace);
         }
+        self.used_bytes += new_len - old_len;
+
+        let data = self.file_mut(id)?;
+        data.resize(new_len, 0);
+        data[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn truncate(&mut self, id: InodeId, size: usize) -> Result<(), FsError> {
+        let data = self.file_mut(id)?;
+        let old_len = data.len();
+        data.truncate(size);
+        data.shrink_to_fit();
+        let freed = old_len - data.len();
+        self.used_bytes -= freed;
+        Ok(())
     }
 }
 

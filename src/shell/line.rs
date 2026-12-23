@@ -1,5 +1,3 @@
-/// longest line the editor accepts. with the 6-column prompt a line always
-/// fits on one 80-column VGA row, so backspace never has to wrap upwards.
 pub const MAX_LINE: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +11,7 @@ pub enum Action {
 pub struct LineEditor {
     buf: [u8; MAX_LINE],
     len: usize,
+    limit: usize,
 }
 
 impl Default for LineEditor {
@@ -26,7 +25,13 @@ impl LineEditor {
         LineEditor {
             buf: [0; MAX_LINE],
             len: 0,
+            limit: MAX_LINE,
         }
+    }
+
+    /// prompt + line must fit on one row, backspace can't wrap upwards
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(MAX_LINE);
     }
 
     pub fn feed(&mut self, c: char) -> Action {
@@ -36,7 +41,7 @@ impl LineEditor {
                 self.len -= 1;
                 Action::Erase
             }
-            ' '..='~' if self.len < MAX_LINE => {
+            ' '..='~' if self.len < self.limit => {
                 self.buf[self.len] = c as u8;
                 self.len += 1;
                 Action::Echo(c)

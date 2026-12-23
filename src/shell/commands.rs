@@ -25,7 +25,7 @@ const COMMANDS: &[(&str, &str)] = &[
 fn uptime() -> (u64, u64, u64) {
     let ticks = crate::interrupts::ticks();
     let secs = ticks * 65536 / 1_193_182;
-    (secs / 3600, secs / 60, secs % 60)
+    (secs / 3600, (secs / 60) % 60, secs % 60)
 }
 
 fn heap_usage() -> (usize, usize, usize) {
@@ -73,7 +73,7 @@ pub fn execute(line: &str, cwd: &mut InodeId) {
         }
         Some("riasfetch") => {
             let (hr, min, sec) = uptime();
-            let (used, total, _free) = heap_usage();
+            let (used, _free, total) = heap_usage();
             println!("os: riasOS");
             println!("kernel: rias");
             println!("shell: riash");

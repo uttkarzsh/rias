@@ -2,12 +2,12 @@
 
 use crate::{
     fs::{
-        FILESYS, FsError, InodeId, Kind, MAX_NAME, ROOT, RiasFS,
+        FILESYS, FileSystem, FsError, InodeId, MAX_NAME, ROOT,
         path::{path_of, resolve, resolve_parent},
     },
     print, println,
 };
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 
 /// prints "cmd: error" if the command failed
 pub fn report(cmd: &str, result: Result<(), FsError>) {
@@ -29,19 +29,19 @@ fn usage(text: &str) -> Result<(), FsError> {
 }
 
 pub fn ls(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
-    let fs = FILESYS.lock();
-    let dir = resolve(&fs, cwd, path.unwrap_or("."))?;
-    let entries = fs.entries(dir)?;
-
-    for (name, &id) in entries {
-        if let Some(Kind::Directory(_)) = fs.get(id).map(|inode| &inode.kind) {
+    let mut fs = FILESYS.lock();
+    let dir = resolve(&mut *fs, cwd, path.unwrap_or("."))?;
+    let mut files = Vec::new();
+    for (name, id) in fs.entries(dir)? {
+        let stat = fs.stat(id)?;
+        if stat.is_dir {
             println!("{name}/");
+        } else {
+            files.push((name, stat.size));
         }
     }
-    for (name, &id) in entries {
-        if let Some(Kind::File(data)) = fs.get(id).map(|inode| &inode.kind) {
-            println!("{name:<width$}{} B", data.len(), width = MAX_NAME + 2);
-        }
+    for (name, size) in files {
+        println!("{name:<width$}{size} B", width = MAX_NAME + 2);
     }
     Ok(())
 }
@@ -51,17 +51,18 @@ pub fn cd(path: Option<&str>, cwd: &mut InodeId) -> Result<(), FsError> {
         *cwd = ROOT;
         return Ok(());
     };
-    let fs = FILESYS.lock();
-    let id = resolve(&fs, *cwd, path)?;
-    // NotADirectory for a file
-    fs.entries(id)?;
+    let mut fs = FILESYS.lock();
+    let id = resolve(&mut *fs, *cwd, path)?;
+    if !fs.stat(id)?.is_dir {
+        return Err(FsError::NotADirectory);
+    }
     *cwd = id;
     Ok(())
 }
 
 pub fn pwd(cwd: InodeId) -> Result<(), FsError> {
-    let fs = FILESYS.lock();
-    println!("{}", path_of(&fs, cwd));
+    let mut fs = FILESYS.lock();
+    println!("{}", path_of(&mut *fs, cwd)?);
     Ok(())
 }
 
@@ -70,8 +71,8 @@ pub fn mkdir(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
         return usage("mkdir <path>");
     };
     let mut fs = FILESYS.lock();
-    let (dir, name) = resolve_parent(&fs, cwd, path)?;
-    fs.create_dir(dir, name)?;
+    let (dir, name) = resolve_parent(&mut *fs, cwd, path)?;
+    fs.create(dir, name, true)?;
     Ok(())
 }
 
@@ -80,8 +81,8 @@ pub fn touch(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
         return usage("touch <path>");
     };
     let mut fs = FILESYS.lock();
-    let (dir, name) = resolve_parent(&fs, cwd, path)?;
-    match fs.create_file(dir, name) {
+    let (dir, name) = resolve_parent(&mut *fs, cwd, path)?;
+    match fs.create(dir, name, false) {
         Ok(_) | Err(FsError::AlreadyExists) => Ok(()),
         Err(e) => Err(e),
     }
@@ -91,10 +92,11 @@ pub fn cat(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
     let Some(path) = path else {
         return usage("cat <path>");
     };
-    let fs = FILESYS.lock();
-    let id = resolve(&fs, cwd, path)?;
-    let bytes = fs.read(id)?;
-    print!("{}", String::from_utf8_lossy(bytes));
+    let mut fs = FILESYS.lock();
+    let id = resolve(&mut *fs, cwd, path)?;
+    let mut bytes = vec![0; fs.stat(id)?.size];
+    fs.read_at(id, 0, &mut bytes)?;
+    print!("{}", String::from_utf8_lossy(&bytes));
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         println!();
     }
@@ -126,18 +128,21 @@ fn put(args: &str, cwd: InodeId, append: bool) -> Result<(), FsError> {
     }
 
     let mut fs = FILESYS.lock();
-    let id = match resolve(&fs, cwd, path) {
+    let id = match resolve(&mut *fs, cwd, path) {
         Ok(id) => id,
         Err(FsError::NotFound) => {
-            let (dir, name) = resolve_parent(&fs, cwd, path)?;
-            fs.create_file(dir, name)?
+            let (dir, name) = resolve_parent(&mut *fs, cwd, path)?;
+            fs.create(dir, name, false)?
         }
         Err(e) => return Err(e),
     };
     if append {
-        fs.append(id, &data)
+        let size = fs.stat(id)?.size;
+        fs.write_at(id, size, &data)
     } else {
-        fs.write(id, &data)
+        // truncate last, so a full disk leaves the old contents alone
+        fs.write_at(id, 0, &data)?;
+        fs.truncate(id, data.len())
     }
 }
 
@@ -146,9 +151,9 @@ pub fn rm(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
         return usage("rm <path>");
     };
     let mut fs = FILESYS.lock();
-    let (dir, name) = resolve_parent(&fs, cwd, path)?;
+    let (dir, name) = resolve_parent(&mut *fs, cwd, path)?;
     let id = fs.lookup(dir, name)?;
-    if let Some(Kind::Directory(_)) = fs.get(id).map(|inode| &inode.kind) {
+    if fs.stat(id)?.is_dir {
         return Err(FsError::IsADirectory);
     }
     fs.remove(dir, name)
@@ -159,11 +164,12 @@ pub fn rmdir(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
         return usage("rmdir <path>");
     };
     let mut fs = FILESYS.lock();
-    let (dir, name) = resolve_parent(&fs, cwd, path)?;
+    let (dir, name) = resolve_parent(&mut *fs, cwd, path)?;
     let id = fs.lookup(dir, name)?;
-    // NotADirectory for a file
-    fs.entries(id)?;
-    if is_within(&fs, cwd, id) {
+    if !fs.stat(id)?.is_dir {
+        return Err(FsError::NotADirectory);
+    }
+    if is_within(&mut *fs, cwd, id)? {
         println!("rmdir: {path}: you are inside it (cd out first)");
         return Ok(());
     }
@@ -171,15 +177,13 @@ pub fn rmdir(path: Option<&str>, cwd: InodeId) -> Result<(), FsError> {
 }
 
 /// true if id is ancestor or below it
-fn is_within(fs: &RiasFS, id: InodeId, ancestor: InodeId) -> bool {
+fn is_within(fs: &mut dyn FileSystem, id: InodeId, ancestor: InodeId) -> Result<bool, FsError> {
     let mut current = id;
-    loop {
-        if current == ancestor {
-            return true;
-        }
+    while current != ancestor {
         if current == ROOT {
-            return false;
+            return Ok(false);
         }
-        current = fs.get(current).map_or(ROOT, |inode| inode.parent);
+        current = fs.stat(current)?.parent;
     }
+    Ok(true)
 }

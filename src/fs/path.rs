@@ -1,20 +1,22 @@
-use super::{FsError, InodeId, ROOT, RiasFS};
-use alloc::{string::String, vec::Vec};
+use super::{FileSystem, FsError, InodeId, ROOT};
+use alloc::{format, string::String};
 
-pub fn resolve(fs: &RiasFS, cwd: InodeId, path: &str) -> Result<InodeId, FsError> {
+pub fn resolve(fs: &mut dyn FileSystem, cwd: InodeId, path: &str) -> Result<InodeId, FsError> {
     let mut current = if path.starts_with('/') { ROOT } else { cwd };
-    fs.get(current).ok_or(FsError::NotFound)?;
+    fs.stat(current)?;
 
     for part in path.split('/') {
         match part {
             "" => {}
             // "file/.." is NotADirectory, not the file's parent
-            "." => {
-                fs.entries(current)?;
-            }
-            ".." => {
-                fs.entries(current)?;
-                current = fs.get(current).ok_or(FsError::NotFound)?.parent;
+            "." | ".." => {
+                let stat = fs.stat(current)?;
+                if !stat.is_dir {
+                    return Err(FsError::NotADirectory);
+                }
+                if part == ".." {
+                    current = stat.parent;
+                }
             }
             name => current = fs.lookup(current, name)?,
         }
@@ -24,7 +26,7 @@ pub fn resolve(fs: &RiasFS, cwd: InodeId, path: &str) -> Result<InodeId, FsError
 
 /// "/home/docs" -> (id of /home, "docs"). only the directory has to exist
 pub fn resolve_parent<'p>(
-    fs: &RiasFS,
+    fs: &mut dyn FileSystem,
     cwd: InodeId,
     path: &'p str,
 ) -> Result<(InodeId, &'p str), FsError> {
@@ -38,21 +40,21 @@ pub fn resolve_parent<'p>(
 }
 
 /// absolute path of id, "/" for the root
-pub fn path_of(fs: &RiasFS, id: InodeId) -> String {
-    let mut names = Vec::new();
-    let mut current = id;
-    while let Some(name) = fs.name_of(current) {
-        names.push(name);
-        current = fs.get(current).map_or(ROOT, |inode| inode.parent);
-    }
-
-    if names.is_empty() {
-        return String::from("/");
-    }
+pub fn path_of(fs: &mut dyn FileSystem, id: InodeId) -> Result<String, FsError> {
     let mut path = String::new();
-    for name in names.iter().rev() {
-        path.push('/');
-        path.push_str(name);
+    let mut current = id;
+    while current != ROOT {
+        let parent = fs.stat(current)?.parent;
+        let entries = fs.entries(parent)?;
+        let (name, _) = entries
+            .iter()
+            .find(|(_, child)| *child == current)
+            .ok_or(FsError::NotFound)?;
+        path = format!("/{name}{path}");
+        current = parent;
     }
-    path
+    if path.is_empty() {
+        path.push('/');
+    }
+    Ok(path)
 }

@@ -16,6 +16,7 @@ pub mod shell;
 pub mod task;
 pub mod vga_buffer;
 
+use bootloader::BootInfo;
 use core::panic::PanicInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,14 @@ pub fn init() {
     x86_64::instructions::interrupts::enable();
 }
 
+pub fn init_memory(boot_info: &'static BootInfo) {
+    let phys_mem_offset = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
+    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let mut frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+}
+
 pub trait Testable {
     fn run(&self) -> ();
 }
@@ -105,14 +114,15 @@ pub fn test_panic_handler(info: &PanicInfo) -> ! {
 
 // entry point for 'cargo test'
 #[cfg(test)]
-use bootloader::{BootInfo, entry_point};
+use bootloader::entry_point;
 
 #[cfg(test)]
 entry_point!(test_kernel_main);
 
 #[cfg(test)]
-fn test_kernel_main(_boot_info: &'static BootInfo) -> ! {
+fn test_kernel_main(boot_info: &'static BootInfo) -> ! {
     init();
+    init_memory(boot_info);
     test_main();
     hlt_loop();
 }
